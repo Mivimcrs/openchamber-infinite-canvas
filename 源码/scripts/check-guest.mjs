@@ -6,8 +6,7 @@
  */
 import { build } from 'esbuild';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -15,7 +14,9 @@ const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, '..', '..');
 const pkgDir = root;
 const sdkCheck = join(here, '..', 'node_modules', '@openchamber', 'sdk', 'scripts', 'check-guest.ts');
-const workDir = mkdtempSync(join(tmpdir(), 'oc-canvas-check-'));
+const tmpRoot = join(root, 'tmp');
+mkdirSync(tmpRoot, { recursive: true });
+const workDir = mkdtempSync(join(tmpRoot, 'oc-canvas-check-'));
 const outfile = join(workDir, 'check-guest.mjs');
 
 try {

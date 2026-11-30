@@ -1,11 +1,13 @@
 # 依赖与构建环境
 node_modules/
 tmp/
+log/
 .build-env/
 
 # 打包与运行产物
 *.zip
 *.log
+执行日志.md
 
 # 系统噪声
 .DS_Store

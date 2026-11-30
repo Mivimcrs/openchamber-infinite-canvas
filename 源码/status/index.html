@@ -50,13 +50,13 @@
       .rows { display: flex; flex-direction: column; gap: 1px; }
       .row { display: flex; align-items: baseline; gap: 6px; padding: 1px 2px; }
       .row .k { color: var(--muted); flex: none; width: 62px; }
-      .row .v { flex: 1; min-width: 0; }
+      .row .v { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       .row .v[data-tone="ok"] { color: var(--ok); }
       .row .v[data-tone="warn"] { color: var(--warn); }
       .row .v[data-tone="err"] { color: var(--err); }
       .row .v[data-tone="muted"] { color: var(--muted); }
 
-      .actions { display: flex; gap: 6px; align-items: center; }
+      .actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
       button { font: inherit; cursor: pointer; border-radius: calc(var(--radius) - 2px); }
       button:disabled { opacity: 0.55; cursor: default; }
       .primary {

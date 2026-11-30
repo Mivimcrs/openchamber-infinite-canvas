@@ -25,6 +25,7 @@ await build({
   platform: 'browser',
   target: 'es2020',
   charset: 'utf8',
+  legalComments: 'none',
   outfile: join(root, 'status', 'main.js'),
 });
 
@@ -34,7 +35,9 @@ await build({
   format: 'esm',
   platform: 'node',
   target: 'node20',
+  alias: { 'jsonc-parser': join(src, 'node_modules', 'jsonc-parser', 'lib', 'esm', 'main.js') },
   charset: 'utf8',
+  legalComments: 'none',
   outfile: join(root, 'service', 'main.mjs'),
 });
 

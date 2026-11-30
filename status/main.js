@@ -1987,6 +1987,7 @@ ${GUEST_UI_LOOK_CSS}`;
   var note = "";
   var noteTone = "";
   var timer = null;
+  var polling = false;
   var describe = (error) => {
     if (error instanceof HostRequestError) return `${error.code}: ${error.message}`;
     return error instanceof Error ? error.message : String(error);
@@ -2014,9 +2015,10 @@ ${GUEST_UI_LOOK_CSS}`;
   var row = (key, value, tone2 = "") => {
     const wrap = el2("div", "row");
     wrap.append(el2("span", "k", key));
-    const v2 = el2("span", "v", value);
-    if (tone2) v2.dataset.tone = tone2;
-    wrap.append(v2);
+    const valueNode = el2("span", "v", value);
+    valueNode.title = value;
+    if (tone2) valueNode.dataset.tone = tone2;
+    wrap.append(valueNode);
     return wrap;
   };
   var summarize = (result) => {
@@ -2030,19 +2032,19 @@ ${GUEST_UI_LOOK_CSS}`;
     const head = el2("div", "head");
     const dot = el2("span", "dot");
     const title = el2("span", "title", "无限画布");
-    head.append(dot, title, el2("span", "spacer"), el2("span", "tag", state?.bridge.hasCanvas ? `画布连接 ${state.bridge.clients}` : ""));
+    head.append(dot, title, el2("span", "spacer"), el2("span", "tag", state?.service.version ? `v${state.service.version}` : ""));
     if (!state) {
       dot.dataset.state = "off";
       rows.append(row("状态", "正在读取…", "muted"));
     } else {
-      const on = state.mcp.enabled;
-      dot.dataset.state = on ? state.bridge.listening ? "on" : "half" : "off";
-      rows.append(state.bridge.listening ? row("桥接", `运行中 · ${state.bridge.url.replace(/^https?:\/\//, "")}`, "ok") : row("桥接", "未运行", "muted"));
-      rows.append(state.bridge.hasCanvas ? row("画布", "已连接", "ok") : row("画布", state.bridge.listening ? "等待网页连接" : "—", state.bridge.listening ? "warn" : "muted"));
-      rows.append(state.mcp.enabled ? row("MCP", "配置已写入（几秒内工具可用）", "ok") : row("MCP", "未写入", "muted"));
+      const connected = state.mcp.enabled && state.service.listening && state.mcp.reachable;
+      dot.dataset.state = connected ? "on" : state.service.listening ? "half" : "off";
+      rows.append(state.service.listening ? row("服务", `运行中 · ${state.service.url.replace(/^https?:\/\//, "")} · 协议 ${state.service.protocolVersion}`, "ok") : row("服务", state.service.responding ? `协议不兼容（${state.service.protocolVersion}）` : "未运行", state.service.responding ? "err" : "muted"));
+      rows.append(state.service.hasCanvas ? row("画布", `已连接 · ${state.service.clients} 个页面`, "ok") : row("画布", state.service.listening ? "等待打开本地画布" : "—", state.service.listening ? "warn" : "muted"));
+      rows.append(state.mcp.enabled ? state.mcp.reachable ? row("MCP", `已连接 · ${state.mcp.toolCount} 个工具`, "ok") : row("MCP", `已配置 · 握手失败${state.mcp.probeError ? `：${state.mcp.probeError}` : ""}`, "err") : state.mcp.configured ? row("MCP", "已禁用", "muted") : row("MCP", "未配置", "muted"));
     }
     const actions = el2("div", "actions");
-    const toggle = el2("button", "primary", busy ? "处理中…" : status?.mcp.enabled ? "关闭（含桥接）" : "开启（起桥 + 开画布）");
+    const toggle = el2("button", "primary", busy ? "处理中…" : status?.mcp.enabled ? "断开接入" : "启动并接入");
     toggle.dataset.mode = status?.mcp.enabled ? "on" : "off";
     toggle.disabled = busy || !status;
     toggle.addEventListener("click", () => {
@@ -2054,6 +2056,14 @@ ${GUEST_UI_LOOK_CSS}`;
       void openFlow();
     });
     actions.append(toggle, open);
+    if (state?.service.owned) {
+      const stop = el2("button", "ghost", "停止服务");
+      stop.disabled = busy;
+      stop.addEventListener("click", () => {
+        void stopFlow();
+      });
+      actions.append(stop);
+    }
     const noteNode = el2("div", "note", note);
     if (noteTone) noteNode.dataset.tone = noteTone;
     root.replaceChildren(head, rows, actions, noteNode);
@@ -2061,7 +2071,6 @@ ${GUEST_UI_LOOK_CSS}`;
   var refresh = async () => {
     try {
       status = await call("/status");
-      if (!busy && !note) note = status.mcp.enabled ? "" : "";
     } catch (error) {
       note = describe(error);
       noteTone = "err";
@@ -2084,10 +2093,8 @@ ${GUEST_UI_LOOK_CSS}`;
         try {
           await host.openUrl(result.openUrl);
         } catch {
-          note = `配置已写入，但没能自动打开网页：${result.openUrl}`;
+          note = `配置已完成，但没能自动打开网页：${result.openUrl}`;
           noteTone = "err";
-          busy = false;
-          render();
           return;
         }
         note = "画布页已打开，等它连上…";
@@ -2114,15 +2121,32 @@ ${GUEST_UI_LOOK_CSS}`;
     try {
       const result = await call("/open", "POST", "{}");
       status = result.status;
-      if (!result.openUrl) throw new Error("缺少 token：先点一次「开启」，或重启桥接");
+      if (!result.openUrl) throw new Error(summarize(result));
       await host.openUrl(result.openUrl);
-      note = "已打开画布页，等它连上…";
-      noteTone = "";
+      note = "已打开本地画布，等它连上…";
       await new Promise((resolve) => setTimeout(resolve, 1500));
       const probe = await call("/probe", "POST", "{}");
       status = probe.status;
       note = probe.canvasReady ? "画布已连接" : "页面还在加载，连上后状态会自己变";
       noteTone = probe.canvasReady ? "ok" : "";
+    } catch (error) {
+      note = describe(error);
+      noteTone = "err";
+    } finally {
+      busy = false;
+      render();
+    }
+  };
+  var stopFlow = async () => {
+    busy = true;
+    note = "";
+    noteTone = "";
+    render();
+    try {
+      const result = await call("/stop", "POST", "{}");
+      status = result.status;
+      note = summarize(result);
+      noteTone = result.ok ? "ok" : "err";
     } catch (error) {
       note = describe(error);
       noteTone = "err";
@@ -2143,6 +2167,9 @@ ${GUEST_UI_LOOK_CSS}`;
     document.body.dataset.surface = ctx.surface;
     render();
     void refresh();
-    poll();
+    if (!polling) {
+      polling = true;
+      poll();
+    }
   });
 })();

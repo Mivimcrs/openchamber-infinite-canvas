@@ -1,9 +1,9 @@
 {
   "name": "openchamber-infinite-canvas",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "OpenChamber 扩展：一键起停 Infinite Canvas 桥接，写入/移除 OpenCode 的 infinite-canvas MCP 配置块，并打开画布网页。",
+  "description": "OpenChamber 扩展：发现并复用 Infinite Canvas 1.0 本地服务，配置 OpenCode V2 MCP，并打开本地画布。",
   "license": "MIT",
   "homepage": "https://github.com/Mivimcrs/openchamber-infinite-canvas",
   "repository": {
@@ -28,7 +28,7 @@
       "statusSection": {
         "entry": "status/index.html",
         "title": "无限画布",
-        "height": 176,
+        "height": 196,
         "defaultExpanded": true
       },
       "service": {
@@ -49,6 +49,7 @@
     "check-manifest": "node 源码/scripts/check-manifest.mjs",
     "check-guest": "node 源码/scripts/check-guest.mjs",
     "check-repo": "node 源码/scripts/check-repo.mjs",
+    "smoke": "npm --prefix 源码 run smoke",
     "check": "npm --prefix 源码 run check"
   }
 }

@@ -1,6 +1,6 @@
 {
   "name": "openchamber-infinite-canvas-source",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -9,7 +9,11 @@
     "check-manifest": "node scripts/check-manifest.mjs",
     "check-guest": "node scripts/check-guest.mjs",
     "check-repo": "node scripts/check-repo.mjs",
-    "check": "npm run typecheck && npm run build && npm run check-manifest && npm run check-guest && npm run check-repo"
+    "smoke": "node scripts/smoke-test.mjs",
+    "check": "npm run typecheck && npm run build && npm run check-manifest && npm run check-guest && npm run smoke && npm run check-repo"
+  },
+  "dependencies": {
+    "jsonc-parser": "^3.3.1"
   },
   "devDependencies": {
     "@openchamber/sdk": "^2.7.2",

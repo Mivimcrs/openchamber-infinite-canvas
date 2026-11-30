@@ -59,7 +59,7 @@ for (const entry of entries) {
 const scopes = ['package.json', 'status', 'service', 'icon.svg', 'README.md', 'LICENSE', '文档', '踩坑日志.md', '源码'];
 const textExt = /\.(js|mjs|ts|json|md|html|svg|txt|yml|yaml)$/i;
 const skip = new Set(['check-repo.mjs', 'package-lock.json']);
-const machinePaths = /[A-Z]:\\|\/Users\/|\/home\//;
+const machinePaths = /[A-Z]:[\\/]|\/Users\/|\/home\//;
 const secrets = [/gho_[A-Za-z0-9]{10,}/, /github_pat_[A-Za-z0-9_]{20,}/, /sk-[A-Za-z0-9]{12,}/];
 const hits = [];
 

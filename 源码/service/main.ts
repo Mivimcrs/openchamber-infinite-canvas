@@ -1,92 +1,85 @@
 /**
- * 无限画布开关 —— 本机服务。
+ * Infinite Canvas 1.0 接入服务。
  *
- * 面板运行在不透明来源的沙箱 iframe 里，只经 host.serviceRequest 调到这里。
- * 这个进程负责三件事：
- *   1. 起停本机桥接服务（@basketikun/canvas-agent，127.0.0.1:17371）
- *   2. 增删 ~/.config/opencode/opencode.json 里的 infinite-canvas MCP 配置块
- *   3. 汇总状态给面板（端口、画布连接数、MCP 是否写入）
- *
- * 一半是进程操作，一半是配置文本的手术式编辑：绝不整份重写 opencode.json，
- * 每次写完都先 JSON.parse 校验，并在写前备份。
+ * 1.0 不再有 canvas-agent 桥接：本地 CLI 同时提供网页、/health 和 /mcp。
+ * 本服务只负责发现/启动本地 CLI、维护 OpenCode V2 的 mcp.servers 配置，
+ * 并把真实状态提供给扩展面板。所有写配置操作都先备份，并保留注释与格式。
  */
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { execFile, spawn } from 'node:child_process';
-import { connect } from 'node:net';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { applyEdits, modify, parse, type ParseError } from 'jsonc-parser';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 
 const PORT = Number(process.env.OPENCHAMBER_SERVICE_PORT ?? 0);
 const TOKEN = process.env.OPENCHAMBER_SERVICE_TOKEN ?? '';
-
 const HOME = homedir();
-const CONFIG_FILE = join(HOME, '.config', 'opencode', 'opencode.json');
-const AGENT_CFG = join(HOME, '.infinite-canvas', 'canvas-agent.json');
-/** 宿主给每个扩展分配的私有数据目录；单独跑时退回到用户目录下的固定位置。 */
 const DATA_DIR = process.env.OPENCHAMBER_SERVICE_DATA_DIR || join(HOME, '.openchamber-infinite-canvas');
 const LOG_DIR = join(DATA_DIR, 'logs');
-const AGENT_VERSION = '0.6.0';
-const AGENT_REL = join('node_modules', '@basketikun', 'canvas-agent', 'dist', 'index.js');
-const BRIDGE_PORT = 17371;
-const BRIDGE_DEFAULT_URL = `http://127.0.0.1:${BRIDGE_PORT}`;
-/** 画布站点固定指向 canvas.best；自建/镜像站点可用 CANVAS_SITE 覆盖（要带 /canvas 路径）。 */
-const CANVAS_SITE = process.env.CANVAS_SITE || 'https://canvas.best/canvas';
-const BACKUPS_KEPT = 10;
+const CONFIG_FILE = process.env.OPENCODE_CONFIG_FILE || join(HOME, '.config', 'opencode', 'opencode.json');
+const CANVAS_CONFIG_FILE = process.env.INFINITE_CANVAS_CONFIG_FILE || join(HOME, '.infinite-canvas', 'canvas-mcp.json');
+const CANVAS_DATA_DIR = process.env.INFINITE_CANVAS_DATA_DIR || join(HOME, '.infinite-canvas', 'workspace');
+const CLI_VERSION = '1.0.0';
+const CLI_REL = join('node_modules', '@basketikun', 'infinite-canvas', 'dist', 'index.js');
+const PROTOCOL_VERSION = 12;
+const DEFAULT_PORT = readPort();
+const DEFAULT_URL = `http://127.0.0.1:${DEFAULT_PORT}`;
+const FORMATTING = { insertSpaces: true, tabSize: 2, eol: '\n' } as const;
 
-/**
- * 依序查找 canvas-agent 的 dist/index.js：
- *   1. CANVAS_AGENT_JS（给把 agent 装在别处的用户）
- *   2. ~/.infinite-canvas/agent（README 推荐的安装位置）
- *   3. <扩展数据目录>/agent
- * 第一个存在的即采用；都没有时由 ensureBridge / setMcp 给出安装命令。
- */
-const agentCandidates = (): string[] => [
-  process.env.CANVAS_AGENT_JS || '',
-  join(HOME, '.infinite-canvas', 'agent', AGENT_REL),
-  join(DATA_DIR, 'agent', AGENT_REL),
-].filter((path) => Boolean(path));
-
-const resolveAgentJs = (): string | null => {
-  for (const candidate of agentCandidates()) {
-    if (existsSync(candidate)) return candidate;
-  }
-  return null;
+type HealthInfo = {
+  ok: boolean;
+  compatible: boolean;
+  protocolVersion: number;
+  clients: number;
+  hasCanvas: boolean;
 };
 
-const agentInstallHint = (): string => [
-  `找不到 Canvas Agent（@basketikun/canvas-agent ${AGENT_VERSION}）。`,
-  '安装命令：',
-  `npm install --prefix "${join(HOME, '.infinite-canvas', 'agent')}" @basketikun/canvas-agent@${AGENT_VERSION}`,
-  '已经装在别处的话，把用户环境变量 CANVAS_AGENT_JS 指向 ...\\dist\\index.js 后重启 OpenChamber。',
-].join('\n');
-
-const mcpConfig = (agentJs: string) => ({
-  type: 'local',
-  command: ['node', agentJs, 'mcp'],
-  enabled: true,
-  timeout: 120000,
-});
-
-/** 与 opencode.json 里实际写入的形状保持一致，缩进按文件里的 mcp 段（4 空格键、6 空格值）。 */
-const mcpBlock = (agentJs: string): string => {
-  const lines = JSON.stringify(mcpConfig(agentJs), null, 2).split('\n');
-  return `${lines.map((line, index) => (index === 0 ? `    "infinite-canvas": ${line}` : `    ${line}`)).join('\n')},`;
+type McpProbe = {
+  reachable: boolean;
+  toolCount: number;
+  version: string;
+  protocolVersion: string;
+  error?: string;
 };
 
-const BLOCK_ANY_RE = /"infinite-canvas"\s*:\s*\{[^{}]*?\}/;
-/** 带后置逗号的块，连同它前面的空白一起吃掉，避免在 mcp 段里留下空行。 */
-const BLOCK_FIRST_RE = /[\r\n]*[ \t]*"infinite-canvas"\s*:\s*\{[^{}]*?\}\s*,/;
-/** 最后一个条目（没有后置逗号）：吃掉前置逗号和前置空白。 */
-const BLOCK_LAST_RE = /,[\r\n]*[ \t]*"infinite-canvas"\s*:\s*\{[^{}]*?\}(?=[\r\n]*[ \t]*\})/;
-const ENABLED_RE = /("infinite-canvas"\s*:\s*\{[^{}]*?"enabled"\s*:\s*)(true|false)/;
-const MCP_ANCHOR_RE = /"mcp"\s*:\s*\{/;
+type CliInfo = { installed: boolean; path: string | null; version: string };
+
+type ConfigDoc = { text: string; value: Record<string, unknown> };
+
+type Step = { name: string; ok: boolean; detail: string };
 
 class ServiceError extends Error {
   constructor(readonly status: number, message: string) {
     super(message);
   }
 }
+
+let ownedChild: ChildProcess | null = null;
+let ownedUrl = '';
+let spawnError = '';
+let queue: Promise<unknown> = Promise.resolve();
+
+function readPort(): number {
+  const value = Number(process.env.INFINITE_CANVAS_PORT || 17371);
+  return Number.isInteger(value) && value >= 1 && value <= 65535 ? value : 17371;
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+const enqueue = <T>(work: () => Promise<T>): Promise<T> => {
+  const run = queue.then(work, work);
+  queue = run.then(() => undefined, () => undefined);
+  return run;
+};
+
+const log = (line: string): void => {
+  try {
+    mkdirSync(LOG_DIR, { recursive: true });
+    const stamp = new Date().toISOString().replace('T', ' ').slice(0, 19);
+    writeFileSync(join(LOG_DIR, 'service.log'), `[${stamp}] ${line}\n`, { encoding: 'utf8', flag: 'a' });
+  } catch { /* 日志失败不影响主流程 */ }
+};
 
 const send = (res: ServerResponse, status: number, body: unknown): void => {
   if (res.destroyed || res.writableEnded) return;
@@ -114,215 +107,331 @@ const readBody = (req: IncomingMessage): Promise<string> => new Promise((resolve
   req.on('error', reject);
 });
 
-/* ------------------------------------------------------------------ 日志 */
+const asRecord = (value: unknown): Record<string, unknown> | null =>
+  value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
 
-const log = (line: string): void => {
+const readJsonFile = (path: string): unknown => {
   try {
-    mkdirSync(LOG_DIR, { recursive: true });
-    const stamp = new Date().toISOString().replace('T', ' ').slice(0, 19);
-    writeFileSync(join(LOG_DIR, 'service.log'), `[${stamp}] ${line}\n`, { encoding: 'utf8', flag: 'a' });
-  } catch { /* 日志失败不影响主流程 */ }
-};
-
-/* ------------------------------------------------------------ 桥接服务 */
-
-const isListening = (): Promise<boolean> => new Promise((resolve) => {
-  const socket = connect({ port: BRIDGE_PORT, host: '127.0.0.1' });
-  const done = (value: boolean) => {
-    socket.destroy();
-    resolve(value);
-  };
-  socket.setTimeout(700);
-  socket.once('connect', () => done(true));
-  socket.once('timeout', () => done(false));
-  socket.once('error', () => done(false));
-});
-
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-
-const readAgentConfig = (): { url: string; token: string } | null => {
-  if (!existsSync(AGENT_CFG)) return null;
-  try {
-    const parsed = JSON.parse(readFileSync(AGENT_CFG, 'utf8')) as { url?: string; token?: string };
-    if (!parsed.token) return null;
-    return { url: parsed.url || BRIDGE_DEFAULT_URL, token: parsed.token };
+    return JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
   } catch {
     return null;
   }
 };
 
-const health = async (): Promise<{ ok: boolean; clients: number; hasCanvas: boolean } | null> => {
+const normalizeBaseUrl = (raw: string): string => {
+  const url = new URL(raw);
+  if (url.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) {
+    throw new ServiceError(400, 'Infinite Canvas 1.0 只能使用本机 HTTP 地址。');
+  }
+  if (url.username || url.password || url.search || url.hash) {
+    throw new ServiceError(400, '服务地址不能包含账号、查询参数或 fragment。');
+  }
+  url.pathname = url.pathname.replace(/\/+$/, '');
+  return url.toString().replace(/\/$/, '');
+};
+
+const configuredCanvasUrl = (): string | null => {
+  const explicit = process.env.INFINITE_CANVAS_URL?.trim();
+  if (explicit) return normalizeBaseUrl(explicit);
+  const config = asRecord(readJsonFile(CANVAS_CONFIG_FILE));
+  return typeof config?.url === 'string' && config.url.trim() ? normalizeBaseUrl(config.url.trim()) : null;
+};
+
+const candidateUrls = (): string[] => {
+  const explicit = process.env.INFINITE_CANVAS_URL?.trim();
+  if (explicit) return [normalizeBaseUrl(explicit)];
+  return [...new Set([configuredCanvasUrl(), DEFAULT_URL].filter((value): value is string => Boolean(value)))];
+};
+
+async function requestJson(url: string, init: RequestInit = {}, timeoutMs = 2000): Promise<unknown> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 1500);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetch(`${BRIDGE_DEFAULT_URL}/health`, { signal: controller.signal });
-    if (!response.ok) return null;
-    const body = (await response.json()) as { ok?: boolean; clients?: number; hasCanvas?: boolean };
-    return { ok: Boolean(body.ok), clients: Number(body.clients ?? 0), hasCanvas: Boolean(body.hasCanvas) };
-  } catch {
-    return null;
+    const response = await fetch(url, { ...init, signal: controller.signal });
+    const text = await response.text();
+    if (!response.ok) throw new ServiceError(response.status, `服务返回 HTTP ${response.status}`);
+    const contentType = response.headers.get('content-type') || '';
+    if (contentType.includes('text/event-stream')) {
+      const payloads = text.split(/\r?\n/)
+        .filter((line) => line.startsWith('data:'))
+        .map((line) => line.slice(5).trim())
+        .filter(Boolean);
+      return JSON.parse(payloads.at(-1) || '{}');
+    }
+    return JSON.parse(text || '{}');
   } finally {
     clearTimeout(timer);
   }
+}
+
+const probeHealth = async (baseUrl: string): Promise<HealthInfo | null> => {
+  try {
+    const body = asRecord(await requestJson(`${baseUrl}/health`, {}, 900));
+    if (!body || body.ok !== true) return null;
+    const protocolVersion = Number(body.protocolVersion ?? 0);
+    return {
+      ok: true,
+      compatible: protocolVersion === PROTOCOL_VERSION,
+      protocolVersion,
+      clients: Number(body.clients ?? 0),
+      hasCanvas: Boolean(body.hasCanvas),
+    };
+  } catch {
+    return null;
+  }
 };
 
-/** 起桥接：已监听就复用，否则分离启动并等到端口和 token 都就绪。 */
-const ensureBridge = async (): Promise<{ started: boolean; detail: string }> => {
-  if (await isListening()) return { started: false, detail: '桥接已在运行，复用现有实例' };
-  const agentJs = resolveAgentJs();
-  if (!agentJs) throw new ServiceError(500, agentInstallHint());
-  const child = spawn(process.execPath, [agentJs], {
+const findRunningService = async (): Promise<string | null> => {
+  for (const url of candidateUrls()) {
+    const health = await probeHealth(url);
+    if (health?.compatible) return url;
+  }
+  return null;
+};
+
+const currentServiceUrl = async (): Promise<string> => (await findRunningService()) || candidateUrls()[0] || DEFAULT_URL;
+
+const cliCandidates = (): string[] => [
+  process.env.INFINITE_CANVAS_JS || '',
+  join(HOME, '.infinite-canvas', 'cli', CLI_REL),
+  join(HOME, '.infinite-canvas', CLI_REL),
+  join(DATA_DIR, 'runtime', CLI_REL),
+].filter(Boolean);
+
+const resolveCli = (): CliInfo => {
+  for (const path of cliCandidates()) {
+    if (!existsSync(path)) continue;
+    const pkg = asRecord(readJsonFile(join(dirname(dirname(path)), 'package.json')));
+    return { installed: true, path, version: typeof pkg?.version === 'string' ? pkg.version : CLI_VERSION };
+  }
+  return { installed: false, path: null, version: CLI_VERSION };
+};
+
+const cliInstallHint = (): string => [
+  `找不到 Infinite Canvas ${CLI_VERSION} CLI。`,
+  '安装命令：',
+  `npm install --prefix "${join(HOME, '.infinite-canvas', 'cli')}" @basketikun/infinite-canvas@${CLI_VERSION}`,
+  '已经装在别处的话，把用户环境变量 INFINITE_CANVAS_JS 指向 dist/index.js 后重启 OpenChamber。',
+].join('\n');
+
+const ensureService = async (): Promise<{ started: boolean; detail: string; url: string }> => {
+  const running = await findRunningService();
+  if (running) return { started: false, detail: '复用已运行的 1.0 本地服务', url: running };
+
+  const target = candidateUrls()[0] || DEFAULT_URL;
+  const existing = await probeHealth(target);
+  if (existing && !existing.compatible) {
+    throw new ServiceError(409, `${target} 正在运行，但协议版本是 ${existing.protocolVersion}，需要 Infinite Canvas 1.0（协议 ${PROTOCOL_VERSION}）。`);
+  }
+
+  const cli = resolveCli();
+  if (!cli.installed || !cli.path) throw new ServiceError(500, cliInstallHint());
+  const port = Number(new URL(target).port || (new URL(target).protocol === 'https:' ? 443 : 80));
+  spawnError = '';
+  const child = spawn(process.execPath, [cli.path, 'serve', '--data-dir', CANVAS_DATA_DIR, '--port', String(port)], {
     detached: true,
     stdio: 'ignore',
     windowsHide: true,
   });
+  ownedChild = child;
+  ownedUrl = target;
+  child.once('error', (error) => { spawnError = error.message; });
+  child.once('exit', (code) => {
+    if (ownedChild === child) ownedChild = null;
+    log(`本地服务退出 pid=${child.pid ?? '?'} code=${code ?? '?'}`);
+  });
   child.unref();
-  log(`启动桥接 pid=${child.pid ?? '?'} agent=${agentJs}`);
+  log(`启动本地服务 pid=${child.pid ?? '?'} url=${target} cli=${cli.path}`);
 
-  // 宿主对面板请求的默认等待是 20 秒，这里留出余量，超时也要在宿主放弃前给出人话。
   for (let i = 0; i < 30; i += 1) {
     await sleep(500);
-    if ((await isListening()) && readAgentConfig()) return { started: true, detail: `桥接已启动（pid ${child.pid ?? '?'}）` };
-  }
-  throw new ServiceError(504, `桥接启动超时：127.0.0.1:${BRIDGE_PORT} 一直没就绪，稍后再点一次「开启」试试。`);
-};
-
-/** 按进程树收掉桥接：先子进程（Codex app-server），再父进程。 */
-const stopBridge = async (): Promise<{ stopped: boolean; detail: string }> => {
-  if (!(await isListening())) return { stopped: false, detail: '桥接本来就没在运行' };
-  const script = [
-    `$conn = Get-NetTCPConnection -LocalPort ${BRIDGE_PORT} -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1`,
-    'if ($conn) {',
-    '  $procId = $conn.OwningProcess',
-    '  Get-CimInstance Win32_Process -Filter "ParentProcessId=$procId" -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }',
-    '  Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue',
-    '}',
-  ].join('; ');
-  await new Promise<void>((resolve, reject) => {
-    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], (error) => {
-      if (error) reject(new ServiceError(500, `停止桥接失败：${error.message}`));
-      else resolve();
-    });
-  });
-  for (let i = 0; i < 20; i += 1) {
-    await sleep(300);
-    if (!(await isListening())) {
-      log('桥接已停止');
-      return { stopped: true, detail: '桥接进程树已停止' };
+    const health = await probeHealth(target);
+    if (health?.compatible) return { started: true, detail: `本地服务已启动（pid ${child.pid ?? '?'}）`, url: target };
+    if (spawnError || child.exitCode !== null) {
+      throw new ServiceError(500, `本地服务启动失败：${spawnError || `进程退出码 ${child.exitCode}`}`);
     }
   }
-  throw new ServiceError(500, '桥接进程仍在监听 17371，可能被其它程序占用');
+  throw new ServiceError(504, `本地服务启动超时：${target} 一直没就绪。可检查 Infinite Canvas 终端日志后再试。`);
 };
 
-/* --------------------------------------------------------- MCP 配置块 */
+const runPowerShell = (script: string): Promise<void> => new Promise((resolve, reject) => {
+  execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], { timeout: 10000 }, (error) => {
+    if (error) reject(error);
+    else resolve();
+  });
+});
 
-const readConfig = (): string => {
-  if (!existsSync(CONFIG_FILE)) return '{\n  "$schema": "https://opencode.ai/config.json"\n}\n';
-  return readFileSync(CONFIG_FILE, 'utf8').replace(/^\uFEFF/, '');
+const stopOwnedService = async (): Promise<{ stopped: boolean; detail: string }> => {
+  const child = ownedChild;
+  if (!child || child.exitCode !== null || !ownedUrl) {
+    return { stopped: false, detail: '当前服务不是本扩展启动的，不会停止它。' };
+  }
+  const pid = child.pid;
+  if (!pid) return { stopped: false, detail: '启动进程编号不可用，未执行停止。' };
+  const script = [
+    `$procId = ${pid}`,
+    'Get-CimInstance Win32_Process -Filter "ParentProcessId=$procId" -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }',
+    'Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue',
+  ].join('; ');
+  try {
+    await runPowerShell(script);
+  } catch (error) {
+    throw new ServiceError(500, `停止扩展启动的服务失败：${(error as Error).message}`);
+  }
+  for (let i = 0; i < 20; i += 1) {
+    await sleep(200);
+    if (!(await probeHealth(ownedUrl))) {
+      ownedChild = null;
+      ownedUrl = '';
+      log(`已停止扩展启动的服务 pid=${pid}`);
+      return { stopped: true, detail: '扩展启动的本地服务已停止' };
+    }
+  }
+  throw new ServiceError(500, '服务进程仍在运行，未按端口强制停止其他程序。');
 };
+
+const parseConfig = (text: string): ConfigDoc => {
+  const errors: ParseError[] = [];
+  const parsed = parse(text, errors, { allowTrailingComma: true, disallowComments: false });
+  if (errors.length) {
+    const first = errors[0];
+    throw new ServiceError(500, `opencode 配置第 ${first.offset + 1} 个字符附近不是合法 JSONC：${first.error}`);
+  }
+  const value = asRecord(parsed);
+  if (!value) throw new ServiceError(500, 'opencode 配置顶层必须是对象。');
+  return { text, value };
+};
+
+const readConfig = (): ConfigDoc => parseConfig(
+  existsSync(CONFIG_FILE) ? readFileSync(CONFIG_FILE, 'utf8').replace(/^\uFEFF/, '') : '{\n  "$schema": "https://opencode.ai/config.json"\n}\n',
+);
 
 const backupConfig = (text: string): void => {
   try {
     mkdirSync(LOG_DIR, { recursive: true });
-    const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 15);
-    copyFileSync(CONFIG_FILE, join(LOG_DIR, `opencode.backup.${stamp}.json`));
-    const backups = readdirSync(LOG_DIR)
-      .filter((name) => name.startsWith('opencode.backup.'))
-      .map((name) => ({ name, mtime: statSync(join(LOG_DIR, name)).mtimeMs }))
-      .sort((a, b) => b.mtime - a.mtime);
-    for (const extra of backups.slice(BACKUPS_KEPT)) unlinkSync(join(LOG_DIR, extra.name));
-  } catch {
-    log('配置备份失败（继续写入）');
-  }
-  void text;
-};
-
-const writeConfig = (next: string): void => {
-  try {
-    JSON.parse(next);
+    const stamp = new Date().toISOString().replace(/[-:TZ.]/g, '');
+    writeFileSync(join(LOG_DIR, `opencode.backup.${stamp}.json`), text, 'utf8');
   } catch (error) {
-    throw new ServiceError(500, `生成的 JSON 不合法，已放弃写入：${(error as Error).message}`);
+    throw new ServiceError(500, `配置备份失败，已放弃写入：${(error as Error).message}`);
   }
-  mkdirSync(join(HOME, '.config', 'opencode'), { recursive: true });
-  writeFileSync(CONFIG_FILE, next, 'utf8');
 };
 
-const mcpEnabled = (): boolean => BLOCK_ANY_RE.test(readConfig());
-
-const setMcp = (on: boolean): { changed: boolean; detail: string } => {
-  const text = readConfig();
-  const had = BLOCK_ANY_RE.test(text);
-
-  if (on) {
-    if (ENABLED_RE.test(text)) {
-      const next = text.replace(ENABLED_RE, '$1true');
-      if (next === text) return { changed: false, detail: 'MCP 配置已在' };
-      backupConfig(text);
-      writeConfig(next);
-      return { changed: true, detail: 'MCP 配置已写回 enabled=true' };
-    }
-    if (had) return { changed: false, detail: 'MCP 配置已在' };
-    const agentJs = resolveAgentJs();
-    if (!agentJs) throw new ServiceError(500, agentInstallHint());
-    backupConfig(text);
-    const emptyMcp = /"mcp"\s*:\s*\{\s*\}/.test(text);
-    if (!MCP_ANCHOR_RE.test(text) || emptyMcp) {
-      // 没有 mcp 段（新装的 OpenCode 常见），或 mcp 是空对象：整份解析后补一段。
-      // 只有这条路径会重排格式；已有条目的文件仍走下面的手术式插入。
-      const parsed = JSON.parse(text) as Record<string, unknown>;
-      const existing = parsed.mcp && typeof parsed.mcp === 'object' && !Array.isArray(parsed.mcp)
-        ? parsed.mcp as Record<string, unknown>
-        : {};
-      parsed.mcp = { ...existing, 'infinite-canvas': mcpConfig(agentJs) };
-      writeConfig(`${JSON.stringify(parsed, null, 2)}\n`);
-      return { changed: true, detail: 'MCP 配置块已写入（原文件没有 mcp 条目，已补上）' };
-    }
-    const next = text.replace(MCP_ANCHOR_RE, (anchor) => `${anchor}\n${mcpBlock(agentJs)}`);
-    writeConfig(next);
-    return { changed: true, detail: 'MCP 配置块已写入' };
-  }
-
-  if (!had) return { changed: false, detail: 'MCP 配置本来就没有' };
-  backupConfig(text);
-  const next = BLOCK_FIRST_RE.test(text)
-    ? text.replace(BLOCK_FIRST_RE, '')
-    : text.replace(BLOCK_LAST_RE, '');
-  writeConfig(next);
-  return { changed: true, detail: 'MCP 配置块已移除' };
+const writeConfig = (text: string): void => {
+  parseConfig(text);
+  mkdirSync(dirname(CONFIG_FILE), { recursive: true });
+  writeFileSync(CONFIG_FILE, text, 'utf8');
 };
 
-/* ---------------------------------------------------------------- 状态 */
+const mcpConfig = (baseUrl: string, on: boolean) => ({
+  type: 'remote',
+  url: `${baseUrl}/mcp`,
+  oauth: false,
+  protocol: 'legacy',
+  timeout: { startup: 10000, catalog: 30000, execution: 120000 },
+  disabled: !on,
+});
 
-type Step = { name: string; ok: boolean; detail: string };
-
-const snapshot = async () => {
-  const listening = await isListening();
-  const agent = readAgentConfig();
-  const agentJs = resolveAgentJs();
-  const healthInfo = listening ? await health() : null;
+const mcpState = (doc: ConfigDoc) => {
+  const mcp = asRecord(doc.value.mcp);
+  const servers = asRecord(mcp?.servers);
+  const server = asRecord(servers?.['infinite-canvas']);
   return {
-    bridge: {
-      listening,
-      clients: healthInfo?.clients ?? 0,
-      hasCanvas: Boolean(healthInfo?.hasCanvas),
-      url: agent?.url ?? BRIDGE_DEFAULT_URL,
-    },
-    mcp: { enabled: mcpEnabled(), path: CONFIG_FILE },
-    agent: { installed: Boolean(agentJs), path: agentJs, hasToken: Boolean(agent?.token) },
+    configured: Boolean(server),
+    enabled: Boolean(server) && server?.disabled !== true,
+    url: typeof server?.url === 'string' ? server.url : '',
+    legacy: Boolean(mcp && Object.prototype.hasOwnProperty.call(mcp, 'infinite-canvas')),
   };
 };
 
-const canvasLink = (): string => {
-  const agent = readAgentConfig();
-  if (!agent) return '';
-  return `${CANVAS_SITE}?mode=recent#agentUrl=${agent.url}&agentToken=${agent.token}`;
+const setMcp = (on: boolean, baseUrl: string): { changed: boolean; detail: string } => {
+  const doc = readConfig();
+  const before = mcpState(doc);
+  let next = doc.text;
+  if (before.legacy) {
+    next = applyEdits(next, modify(next, ['mcp', 'infinite-canvas'], undefined, { formattingOptions: FORMATTING }));
+  }
+  next = applyEdits(next, modify(next, ['mcp', 'servers', 'infinite-canvas'], mcpConfig(baseUrl, on), { formattingOptions: FORMATTING }));
+  parseConfig(next);
+  if (next === doc.text) return { changed: false, detail: on ? 'MCP 已配置并启用' : 'MCP 已配置为禁用' };
+  backupConfig(doc.text);
+  writeConfig(next);
+  return {
+    changed: true,
+    detail: on
+      ? `OpenCode V2 MCP 已写入 mcp.servers${before.legacy ? '，并移除了旧顶层配置' : ''}`
+      : 'OpenCode MCP 已禁用，本地服务与画布保持运行',
+  };
 };
 
+const postMcp = async (baseUrl: string, body: unknown): Promise<Record<string, unknown>> => {
+  const response = await requestJson(`${baseUrl}/mcp`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+    body: JSON.stringify(body),
+  }, 3500);
+  return asRecord(response) || {};
+};
+
+const probeMcp = async (baseUrl: string): Promise<McpProbe> => {
+  try {
+    const init = await postMcp(baseUrl, {
+      jsonrpc: '2.0', id: 1, method: 'initialize',
+      params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'openchamber-infinite-canvas', version: '0.2.0' } },
+    });
+    const result = asRecord(init.result);
+    const serverInfo = asRecord(result?.serverInfo);
+    if (!serverInfo) throw new Error('初始化响应缺少 serverInfo');
+    const list = await postMcp(baseUrl, { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+    const tools = asRecord(list.result)?.tools;
+    return {
+      reachable: true,
+      toolCount: Array.isArray(tools) ? tools.length : 0,
+      version: typeof serverInfo.version === 'string' ? serverInfo.version : '',
+      protocolVersion: typeof result?.protocolVersion === 'string' ? result.protocolVersion : '',
+    };
+  } catch (error) {
+    return { reachable: false, toolCount: 0, version: '', protocolVersion: '', error: error instanceof Error ? error.message : String(error) };
+  }
+};
+
+const snapshot = async () => {
+  const url = await currentServiceUrl();
+  const health = await probeHealth(url);
+  const cli = resolveCli();
+  let mcp: ReturnType<typeof mcpState> & { path: string; error?: string } = {
+    configured: false, enabled: false, url: '', legacy: false, path: CONFIG_FILE,
+  };
+  try {
+    mcp = { ...mcpState(readConfig()), path: CONFIG_FILE };
+  } catch (error) {
+    mcp.error = error instanceof Error ? error.message : String(error);
+  }
+  const probe = health?.compatible ? await probeMcp(url) : { reachable: false, toolCount: 0, version: '', protocolVersion: '', error: '本地服务未运行或协议不兼容' };
+  return {
+    service: {
+      url,
+      responding: Boolean(health),
+      listening: Boolean(health?.compatible),
+      compatible: Boolean(health?.compatible),
+      protocolVersion: health?.protocolVersion ?? 0,
+      clients: health?.clients ?? 0,
+      hasCanvas: Boolean(health?.hasCanvas),
+      version: probe.version || cli.version,
+      owned: Boolean(ownedChild && ownedChild.exitCode === null && ownedUrl === url),
+      cliInstalled: cli.installed,
+    },
+    mcp: { ...mcp, reachable: probe.reachable, toolCount: probe.toolCount, serverVersion: probe.version, probeError: probe.error },
+  };
+};
+
+const canvasLink = (baseUrl: string): string => `${baseUrl}/canvas?mode=recent`;
+
 const waitForCanvas = async (): Promise<boolean> => {
-  for (let i = 0; i < 40; i += 1) {
+  for (let i = 0; i < 30; i += 1) {
     await sleep(500);
-    const info = await health();
-    if (info?.hasCanvas) return true;
+    const url = await currentServiceUrl();
+    const health = await probeHealth(url);
+    if (health?.hasCanvas) return true;
   }
   return false;
 };
@@ -330,54 +439,47 @@ const waitForCanvas = async (): Promise<boolean> => {
 const turnOn = async () => {
   const steps: Step[] = [];
   try {
-    const bridge = await ensureBridge();
-    steps.push({ name: '桥接服务', ok: true, detail: bridge.detail });
-  } catch (error) {
-    steps.push({ name: '桥接服务', ok: false, detail: (error as Error).message });
-    log(`开启失败：${(error as Error).message}`);
-    return { ok: false, steps, status: await snapshot(), openUrl: '' };
-  }
-
-  try {
-    const mcp = setMcp(true);
+    const service = await ensureService();
+    steps.push({ name: '本地服务', ok: true, detail: service.detail });
+    const mcp = setMcp(true, service.url);
     steps.push({ name: 'MCP 配置', ok: true, detail: mcp.detail });
-    log(`开启：${mcp.detail}`);
+    const probe = await probeMcp(service.url);
+    steps.push({ name: 'MCP 握手', ok: probe.reachable, detail: probe.reachable ? `Infinite Canvas ${probe.version || '1.0'} · ${probe.toolCount} 个工具` : probe.error || '握手失败' });
+    log(`开启：${steps.map((step) => step.detail).join('；')}`);
+    return { ok: probe.reachable, steps, status: await snapshot(), openUrl: canvasLink(service.url) };
   } catch (error) {
-    steps.push({ name: 'MCP 配置', ok: false, detail: (error as Error).message });
+    const message = error instanceof Error ? error.message : String(error);
+    steps.push({ name: '开启', ok: false, detail: message });
+    log(`开启失败：${message}`);
     return { ok: false, steps, status: await snapshot(), openUrl: '' };
   }
-
-  const link = canvasLink();
-  steps.push({ name: '画布网页', ok: Boolean(link), detail: link ? '正在打开（mode=recent）' : '缺少 token，先重启一次桥接' });
-  return { ok: true, steps, status: await snapshot(), openUrl: link };
 };
 
 const turnOff = async () => {
   const steps: Step[] = [];
-  let ok = true;
-
   try {
-    const mcp = setMcp(false);
+    const url = await currentServiceUrl();
+    const mcp = setMcp(false, url);
     steps.push({ name: 'MCP 配置', ok: true, detail: mcp.detail });
-    log(`关闭：${mcp.detail}`);
+    steps.push({ name: '本地服务', ok: true, detail: '保持运行；只有扩展自己启动的服务才能单独停止' });
+    log(`断开接入：${mcp.detail}`);
+    return { ok: true, steps, status: await snapshot(), openUrl: '' };
   } catch (error) {
-    ok = false;
-    steps.push({ name: 'MCP 配置', ok: false, detail: (error as Error).message });
+    const message = error instanceof Error ? error.message : String(error);
+    steps.push({ name: '断开接入', ok: false, detail: message });
+    return { ok: false, steps, status: await snapshot(), openUrl: '' };
   }
-
-  try {
-    const bridge = await stopBridge();
-    steps.push({ name: '桥接进程树', ok: true, detail: bridge.detail });
-  } catch (error) {
-    ok = false;
-    steps.push({ name: '桥接进程树', ok: false, detail: (error as Error).message });
-  }
-
-  steps.push({ name: '浏览器', ok: true, detail: '按约定不动，那一页会显示未连接' });
-  return { ok, steps, status: await snapshot(), openUrl: '' };
 };
 
-/* ---------------------------------------------------------------- 路由 */
+const openCanvas = async () => {
+  try {
+    const service = await ensureService();
+    return { ok: true, steps: [{ name: '本地服务', ok: true, detail: service.detail }], status: await snapshot(), openUrl: canvasLink(service.url) };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return { ok: false, steps: [{ name: '打开画布', ok: false, detail: message }], status: await snapshot(), openUrl: '' };
+  }
+};
 
 const server = createServer(async (req, res) => {
   try {
@@ -386,7 +488,6 @@ const server = createServer(async (req, res) => {
       return;
     }
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
-
     if (req.method === 'GET' && url.pathname === '/health') {
       send(res, 200, { ok: true });
       return;
@@ -397,31 +498,32 @@ const server = createServer(async (req, res) => {
     }
     if (req.method === 'POST' && url.pathname === '/on') {
       await readBody(req);
-      send(res, 200, await turnOn());
+      send(res, 200, await enqueue(turnOn));
       return;
     }
     if (req.method === 'POST' && url.pathname === '/off') {
       await readBody(req);
-      send(res, 200, await turnOff());
+      send(res, 200, await enqueue(turnOff));
       return;
     }
     if (req.method === 'POST' && url.pathname === '/open') {
       await readBody(req);
-      const bridge = await ensureBridge();
-      const link = canvasLink();
-      send(res, 200, { ok: Boolean(link), steps: [{ name: '桥接服务', ok: true, detail: bridge.detail }], status: await snapshot(), openUrl: link });
+      send(res, 200, await enqueue(openCanvas));
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/stop') {
+      await readBody(req);
+      send(res, 200, await enqueue(async () => ({ ok: true, steps: [{ name: '本地服务', ok: true, ...await stopOwnedService() }], status: await snapshot(), openUrl: '' })));
       return;
     }
     if (req.method === 'POST' && url.pathname === '/probe') {
       await readBody(req);
-      send(res, 200, { canvasReady: await waitForCanvas(), status: await snapshot() });
+      send(res, 200, await enqueue(async () => ({ canvasReady: await waitForCanvas(), status: await snapshot() })));
       return;
     }
     send(res, 404, { error: 'Not found' });
   } catch (error) {
-    const failure = error instanceof ServiceError
-      ? error
-      : new ServiceError(500, error instanceof Error ? error.message : String(error));
+    const failure = error instanceof ServiceError ? error : new ServiceError(500, error instanceof Error ? error.message : String(error));
     send(res, failure.status, { error: failure.message });
   }
 });
@@ -432,5 +534,5 @@ if (!PORT || !TOKEN) {
 }
 
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`无限画布开关 service listening on 127.0.0.1:${PORT}`);
+  console.log(`Infinite Canvas 1.0 service listening on 127.0.0.1:${PORT}`);
 });
